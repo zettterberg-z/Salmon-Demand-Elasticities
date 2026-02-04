@@ -1,0 +1,446 @@
+---
+title: "IV_assignment1"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+date: "2026-02-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Load Packages and Data
+
+```{r load packages, echo = TRUE}
+rm(list = ls()) # clear environment
+
+tinytex::reinstall_tinytex(         # tar några minuter
+  repository = "illinois")           # som RStudio föreslår
+library(tinytex)
+library(readr)
+library(knitr)
+library(dplyr)
+library(stargazer)
+library(AER)
+library(lubridate)
+library(sandwich)
+library(lmtest)
+
+# set working directory 
+setwd("/Users/fabianzetterberg/Desktop/BAN440/assignment_1")
+df <- read_csv("data/salmon_export.csv")
+```
+
+# Inspect Variables of Interest
+
+Check the spread trough histograms and summary statistics.
+
+```{r inspection}
+par(mfrow = c(2, 2))
+hist(df$weight_tonne)
+hist(df$price_nokkg)
+hist(df$usdnok)
+hist(df$fishmeal)
+par(mfrow = c(1, 1))
+
+print(summary(select(df, weight_tonne, price_nokkg, usdnok, fishmeal, date)))
+```
+# Manipulate variables
+
+1. Perform log transformations
+```{r transformations, echo=TRUE}
+df <- df %>%
+  mutate(
+    date = as.Date(date),
+    Q = weight_tonne,
+    P = price_nokkg,
+    lnQ = log(Q),
+    lnP = log(P),
+    lnUSD = log(usdnok),
+    lnFishmeal = log(fishmeal),
+    trend = as.numeric(date - min(date)) / 30.44)  # roughly "months since start"
+```
+2. Export descriptive table to latex of variables of interest
+```{r output table, echo=FALSE}
+table1_data <- df %>%
+  select(
+    "Log Quantity (Tonnes)"          = lnQ,
+    "Log Export Price (NOK/kg)"    = lnP,
+    "Log Exchange Rate (USD/NOK)"   = lnUSD,
+    "Log Fishmeal Price"            = lnFishmeal,
+  )
+
+stargazer(
+  as.data.frame(table1_data),
+  type = "text",                       # change to latex for exporting
+  title = "Table 1: Descriptive Statistics",
+  summary.stat = c("n", "mean", "sd", "min", "max"),
+  digits = 2, # round to 2 decimals
+  covariate.labels = colnames(table1_data) # set labels
+)
+```
+Next up we estimate a simple OLS:
+\[
+\ln P_t = a - b \ln Q_t + u_t, \quad b>0
+\]
+
+and the IV regression:
+
+\[
+\ln P_t = a - b \ln Q_t + \gamma \ln USD_t + \delta \, trend_t + u_t
+\]
+
+included controls: \(\ln USD_t\), \(trend_t\)
+
+excluded instrument: \(\ln fishmeal_t\)
+
+
+```{r demand-ols-IV}
+demand_ols <- lm(lnP ~ lnQ, data = df) # baseline OLS
+first_stage <- lm(lnQ ~ lnFishmeal + + lnUSD + trend, data = df) # first stage regression
+demand_iv <- ivreg( # second stage regression
+  lnP ~ lnQ + lnUSD + trend | lnFishmeal + lnUSD + trend, data = df)
+
+coef1 <- coeftest(demand_ols, vcov = vcovHC(demand_ols))[,2] # robust errors
+firststage1 <- coeftest(first_stage, vcov = vcovHC(first_stage))[,2] # robust errors
+coef2 <- coeftest(demand_iv, vcov = vcovHC(demand_iv))[,2] # robust errors
+```
+
+As indicated by Wu Hausman we fail to reject endogenity
+
+As indicated by F statistic, Fishmeal price is not a weak instrument
+
+```{r IV diagnostics}
+print(summary(demand_iv, diagnostics = TRUE)$diagnostics) # to check F statistic and Wu-Hausman
+
+# present table as stargazer with robust standard errors
+stargazer(demand_ols, first_stage, demand_iv,
+          se = list(coef1, firststage1, coef2),
+          report = "vc*t",
+          keep.stat = c("n", "rsq"),
+          covariate.labels = c("Log Quantity", "Log Fishmeal Price","Log Exchange Rate (USD/NOK)", "Trend"),
+          dep.var.labels = c("Log Export Price", "Log Quantity", "Log Export Price"),
+          type = "text",
+          digits = 2, # round to 2 decimals
+          add.lines = list(
+            c("Instrument",  "-", "-", "Fishmeal Price")
+          ))
+
+```
+
+# Elasticity
+
+We estimate **inverse demand**:
+
+\[
+\ln P_t = a - b \ln Q_t + u_t, \quad b>0
+\]
+
+Interpretation:
+
+- \(b\) is the (absolute) slope of inverse demand in logs.
+- The demand elasticity (quantity w.r.t. price) is \(\varepsilon = -1/b\).
+
+Extract the coefficients from the two regressions and get the demand elasticity from above calculation. 
+
+```{r demand-ols}
+bhat_ols <- -coef(demand_ols)["lnQ"]  
+bhat_iv  <- -coef(demand_iv)["lnQ"]
+
+# Beräkna elasticiteterna: epsilon = -1/b
+elas_ols <- -1 / bhat_ols
+elas_iv  <- -1 / bhat_iv
+
+print(paste("Price Elasticity OLS:", round(elas_ols, 2)))
+print(paste("Price Elasticity IV:", round(elas_iv, 2)))
+```
+
+# Implied Markups and Marginal Costs (2014).
+
+Begin filtering the data to 2014 and computing average price levels
+
+
+```{r 2014 filter, echo = FALSE}
+
+df_2014 <- df %>% filter(year(date) == 2014)
+
+P_bar <- mean(df_2014$P, na.rm = TRUE)
+```
+
+
+# Company data
+
+Create the table from lecture 2.
+
+``` {r company data, echo = FALSE}
+firms <- tibble(
+  firm = c("Marine Harvest", "Salmar", "Leroy Seafoods", "Cermaq", "Nova Sea",
+           "Nordlaks", "Grieg Seafood", "Alsaker Fjordbruk",
+           "Norway Royal Salmon", "Sinkaberg-Hansen"),
+  share = c(0.239, 0.131, 0.123, 0.049, 0.036, 0.035, 0.035, 0.024, 0.021, 0.019),
+  production_tonnes = c(258000, 141000, 133000, 53000, 38500, 38000, 37500, 25500, 22500, 20500)
+)
+
+kable(firms, digits = 3, caption = "Top 10 producers in Norway (2014): shares and production")
+
+```
+
+# Create Cournot Function
+
+From the market share, quantity and average price level, find the implied marginal costs, markup and lerner index. 
+
+
+With (market) demand elasticity \(|\varepsilon|\), the Cournot markup formula is:
+
+\[
+\frac{P - MC_i}{P} = \frac{s_i}{|\varepsilon|}
+\]
+
+In our log-inverse-demand model:
+
+\[
+\ln P = a - b \ln Q
+\quad\Rightarrow\quad
+|\varepsilon| = \frac{1}{b}
+\]
+
+Therefore, Cournot implies:
+
+\[
+\frac{P - MC_i}{P} = s_i \cdot b
+\quad\Rightarrow\quad
+MC_i = P\,(1 - b s_i)
+\]
+
+```{r Cournot function}
+cournot_ce <- function(b_hat, P_level, firms){
+  firms %>%
+    mutate(
+      lerner_i = share * b_hat,
+      markup_i = P_level * lerner_i,
+      mc_i = P_level - markup_i
+    ) %>%
+    arrange(desc(share))
+}
+```
+
+# Apply Cournot Function
+
+Using a function for cournot calculations, we can find below implied markups, marginal costs and lerner index. 
+
+```{r Apply Cournot Function, echo=FALSE}
+res_ols <- cournot_ce(bhat_ols, P_bar, firms) %>% mutate(model = "OLS") # apply
+res_iv  <- cournot_ce(bhat_iv,  P_bar, firms) %>% mutate(model = "IV") # apply
+
+results <- bind_rows(res_ols, res_iv) 
+
+results_table <- results %>% # change the names for clearer interpretation
+  select(
+    Model        = model,
+    Firm         = firm,
+    `Market share` = share,
+    `Marginal cost` = mc_i,
+    `Markup`    = markup_i,
+    `Lerner index` = lerner_i
+  )
+
+stargazer(
+  as.data.frame(results_table),
+  summary = FALSE,
+  type    = "text",
+  title   = "Cournot-implied marginal costs and markups (2014)",
+  rownames = FALSE,
+  digits  = 2
+)
+```
+# Time Variation in IV Estimates
+
+To examine the strength of the elasticity estimate, we redo the regression over two subsamples (splitted in half).
+
+First, we examine the diagnostics of endogenity and instrument strengh.
+```{r Time variation, echo=FALSE}
+
+mid <- nrow(df)/2
+
+# early period: first half
+df_early <- df %>% slice(1:mid)
+
+# Late period: second half
+df_late <- df %>% slice(mid+1:nrow(df))
+
+# Estimate IV demand for early period
+demand_iv_early <- ivreg(
+  lnP ~ lnQ + lnUSD + trend | lnFishmeal + lnUSD + trend, 
+  data = df_early)
+
+# Estimate IV demand for late period
+demand_iv_late <- ivreg(
+  lnP ~ lnQ + lnUSD + trend | lnFishmeal + lnUSD + trend, 
+  data = df_late)
+
+print("Early sample diagnostics: ")
+print(summary(demand_iv_early, diagnostics = TRUE)$diagnostics) # Inspect F statistica and Wu-Hausman for endogenity
+print("Late sample diagnostics: ") 
+print(summary(demand_iv_late, diagnostics = TRUE)$diagnostics) # Inspect F statistica and Wu-Hausman for endogenity
+
+```
+
+Again we extract elasticities, and add a further comparison to the full sample data.
+
+```{r Time variation elasticites, echo=FALSE}
+# Extract elasticities
+bhat_iv_early <- -coef(demand_iv_early)["lnQ"]
+bhat_iv_late  <- -coef(demand_iv_late)["lnQ"]
+
+elas_iv_early <- -1 / bhat_iv_early
+elas_iv_late  <- -1 / bhat_iv_late
+
+# Compare
+cat("Early period elasticity:", elas_iv_early, "\n")
+cat("Late period elasticity:", elas_iv_late, "\n")
+
+cat("To be compared to full sample elasticity:", elas_iv, "\n")
+```
+
+Full regression output, including subsamples and full sample: 
+```{r Time variation regressions, echo=FALSE}
+# Get robust standard errors for both periods
+coef_early <- coeftest(demand_iv_early, vcov = vcovHC(demand_iv_early))[, 2]
+coef_late  <- coeftest(demand_iv_late, vcov = vcovHC(demand_iv_late))[, 2]
+
+# Present results in a table
+stargazer(demand_iv, demand_iv_early, demand_iv_late,
+          se = list(coef2, coef_early, coef_late),
+          report = "vc*t",
+          keep.stat = c("n", "rsq"),
+          covariate.labels = c("Log Quantity", "Log Exchange Rate (USD/NOK)", "Trend"),
+          dep.var.labels = c("Full Sample", "Early Period", "Late Period"),
+          type = "text",
+          digits = 2,
+          title = "IV Inverse Demand: Full Sample vs. Subperiods",
+          add.lines = list(
+            c("Instrument", "Fishmeal Price", "Fishmeal Price", "Fishmeal Price"),
+           c("Instrument F", "15.05", "0.18", "1.43"))
+          )
+
+```
+
+
+# Bonus Point Question
+
+Lastly, we redo the regressions with data found online: 
+``` {r Bonus Points, echo = FALSE}
+# read file
+salmon_raw <- read_delim("data/salmo_prices_quantity.csv",
+                         delim = ";", escape_double = FALSE,
+                         col_names = FALSE, trim_ws = TRUE, skip = 1) %>%
+  rename(week_code = 1, # change colnames
+         Q_tonnes  = 2,
+         P_nokkg   = 3)
+
+salmon_monthly <- salmon_raw %>% # create date variables, resulting in a month date
+  mutate(
+    year = as.integer(substr(week_code, 1, 4)),
+    week = as.integer(substr(week_code, 6, 7)),
+    # skapa veckodatum (måndag) och därefter månad
+    week_date = as.Date(paste(year, week, 1, sep = "-"), format = "%Y-%U-%u"),
+    month_date = floor_date(week_date, "month")
+  ) %>%
+  group_by(month_date, year) %>%
+  summarise(
+    Q_tonnes = sum(as.numeric(Q_tonnes), na.rm = TRUE),   # sum the quantity for a montly aggregate
+    P_nokkg  = mean(as.numeric(P_nokkg),  na.rm = TRUE),  # sum the quantity for a montly aggregate
+    .groups = "drop"
+  ) %>%
+  rename(date = month_date)
+
+
+## Load fishmeal prices and create monthlt data. 
+
+fish <- read_csv("data/fishfeed_prices.csv") %>%
+  rename(date = observation_date,
+         fishmeal_usd = PFISHUSDM) %>%
+  mutate(date = as.Date(date))
+
+## Load exchange rates from FRED 
+eraw <- read_delim("data/exchange_rate.csv", delim = ";")
+
+usd_nok_daily <- eraw %>% # filter for anly USDNOK
+  filter(BASE_CUR == "USD",
+         QUOTE_CUR == "NOK",
+         TENOR == "SP") %>%
+  transmute(
+    date = as.Date(TIME_PERIOD),
+    usdnok = as.numeric(OBS_VALUE)
+  )
+
+usd_nok_monthly <- usd_nok_daily %>%
+  mutate(month_date = floor_date(date, "month")) %>%
+  group_by(month_date) %>%
+  summarise(usdnok = mean(usdnok, na.rm = TRUE), .groups = "drop") %>% # create the average exchange rate
+  rename(date = month_date)
+
+# Merge salmon + fishmeal + exchange rates
+dfm <- salmon_monthly %>%
+  inner_join(fish,           by = "date") %>%
+  inner_join(usd_nok_monthly, by = "date") %>%
+  arrange(date)
+
+# change the colnames according to the intial regressions + perform transformations
+dfm <- dfm %>%
+  mutate(
+    Q  = Q_tonnes,
+    P  = P_nokkg,
+    fishmeal = fishmeal_usd,
+    lnQ = log(Q),
+    lnP = log(P),
+    lnUSD = log(usdnok),
+    lnFishmeal = log(fishmeal),
+    trend = as.numeric(date - min(date)) / 30.44   # månader sedan start
+  )
+
+demand_ols <- lm(lnP ~ lnQ, data = dfm) 
+
+first_stage <- lm(lnQ ~ lnFishmeal + lnUSD + trend, data = dfm)
+
+demand_iv <- ivreg(
+  lnP ~ lnQ + lnUSD + trend | lnFishmeal + lnUSD + trend,
+  data = dfm
+)
+
+# robust SE
+coef1 <- coeftest(demand_ols, vcov = vcovHC(demand_ols))[,2]
+firststage1 <- coeftest(first_stage, vcov = vcovHC(first_stage))[,2]
+coef2 <- coeftest(demand_iv, vcov = vcovHC(demand_iv))[,2]
+
+# Create ekasticities
+bhat_ols <- -coef(demand_ols)["lnQ"]
+bhat_iv  <- -coef(demand_iv)["lnQ"]
+
+elas_ols <- -1 / bhat_ols
+elas_iv  <- -1 / bhat_iv
+
+cat("Price elasticity OLS:", round(elas_ols, 2), "\n")
+cat("Price elasticity IV :", round(elas_iv, 2), "\n")
+
+# IV‑diagnostics for Wu-hausman and F stat
+print(summary(demand_iv, diagnostics = TRUE)$diagnostics)
+
+
+# present stargazer
+stargazer(demand_ols, first_stage, demand_iv,
+          se = list(coef1, firststage1, coef2),
+          report = "vc*t",
+          keep.stat = c("n", "rsq"),
+          covariate.labels = c("Log Quantity", "Log Fishmeal Price","Log Exchange Rate (USD/NOK)", "Trend"),
+          dep.var.labels = c("Log Export Price", "Log Quantity", "Log Export Price"),
+          type = "text",
+          digits = 2, # round to 2 decimals
+          add.lines = list(
+            c("Instrument",  "-", "-", "Fishmeal Price")
+          ))
+
+```
